@@ -24,6 +24,7 @@ CacaoX turns the spreadsheets your planning team already exports every morning i
 | **Demand** | What is consumed the most? |
 | **Transfer** | What do we move today? Ready-to-go waves (2 free trips + paid extras), safety-stock status, rupture risks and the dedicated/shared position map. |
 | **Slow Movers** | What has been idle for more than 60 days? |
+| **Database** | What is in the history? Table row counts, snapshot history, a table browser and a SELECT-only query box. |
 
 All tables are searchable and sortable.
 
@@ -49,6 +50,14 @@ Each run stores its results in `data/cacaox.db`. The file is git-ignored and use
 | `kpi_snapshots` | Calculated KPIs per day. The run prints the change from the previous stored day. |
 | `material_snapshots` | Stock, cover, status and value per material per day. |
 | `saturation_history` | Shared and dedicated position saturation, merged from the workbook and from every run. The trend chart keeps growing even when the sheet history is trimmed. |
+
+Open the **Database** tab to explore it. To browse rows and run queries live, serve the page locally:
+
+```bash
+python serve_dashboard.py      # http://127.0.0.1:8765, read-only, SELECT only, max 200 rows
+```
+
+Opened straight from disk, the tab shows the snapshot summary embedded in the page.
 
 Options: `--db path/to/file.db` to choose the file, `--no-db` to skip the database. If the database fails, the dashboard is still updated.
 
@@ -85,6 +94,7 @@ FROM material_snapshots WHERE material = '1141' ORDER BY as_of;
 | `index.html` | The dashboard. No build step, no server. |
 | `update_dashboard.py` | Reads the workbooks, recalculates everything and rewrites `index.html`. |
 | `store.py` | Local SQLite history (imports, raw rows, daily snapshots, saturation). |
+| `serve_dashboard.py` | Local read-only server for the dashboard and its Database tab. |
 | `generate_sample_data.py` | Builds the fictional workbooks in `sample_data/`. |
 
 ## Safeguards

@@ -10,6 +10,7 @@ git-ignored).  This gives the dashboard a memory that Excel exports do not have:
                    Lets you rebuild any past day or audit what the ERP export said.
 * kpi_snapshots  - the calculated KPIs per as-of date (one row per day, last run wins).
 * material_snapshots - per-material stock / cover / status per as-of date.
+* materials (view) - the latest material snapshot; what the dashboard's Database tab opens.
 * saturation_history - shared / dedicated position saturation per date.  Readings from
                    the workbook history and from every run are merged here, so the trend
                    chart keeps growing even when the sheet history is trimmed.
@@ -81,6 +82,12 @@ CREATE TABLE IF NOT EXISTS saturation_history (
     source    TEXT                          -- 'sheet' | 'run'
 );
 CREATE INDEX IF NOT EXISTS ix_material_snap ON material_snapshots(material, as_of);
+DROP VIEW IF EXISTS materials;
+CREATE VIEW materials AS
+    SELECT material AS code, description, dc_kg, ext_kg, total_kg, weekly_demand,
+           weeks_cover AS weeks, status, price, value, as_of
+    FROM material_snapshots
+    WHERE as_of = (SELECT MAX(as_of) FROM material_snapshots);
 """
 
 
@@ -185,6 +192,39 @@ class Store:
         row = self.db.execute("SELECT as_of, materials, total_kg, critical FROM kpi_snapshots "
                               "WHERE as_of < ? ORDER BY as_of DESC LIMIT 1", (as_of.isoformat(),)).fetchone()
         return dict(zip(("as_of", "materials", "total_kg", "critical"), row)) if row else None
+
+    TABLE_INFO = [
+        ("materials", "Latest snapshot: one row per active material with every KPI"),
+        ("kpi_snapshots", "One row per day: the KPIs shown on the overview"),
+        ("material_snapshots", "Stock, cover, status and value per material per day"),
+        ("saturation_history", "Shared / dedicated position saturation per day"),
+        ("imports", "Every workbook imported, with its SHA-256"),
+        ("sheet_rows", "Every row of every imported sheet, as JSON"),
+    ]
+
+    def summary(self, history_n=30):
+        """Metadata for the dashboard's Database tab (embedded in the page and served by serve_dashboard.py)."""
+        q = self.db.execute
+        tables = [dict(name=n, description=d, rows=q(f"SELECT COUNT(*) FROM {n}").fetchone()[0])
+                  for n, d in self.TABLE_INFO]
+        cols = ("id", "as_of", "created_at", "materials", "total_kg", "value", "availability", "critical", "overstocked")
+        rows = q("SELECT k.rowid, k.as_of, k.updated_at, k.materials, k.total_kg, k.value, k.availability, "
+                 "k.critical, k.overstocked FROM kpi_snapshots k ORDER BY k.as_of DESC LIMIT ?", (history_n,)).fetchall()
+        history = [dict(zip(cols, r)) for r in rows]
+        snap = dict(history[0]) if history else {}
+        if snap:
+            src = q("SELECT i.file_name FROM kpi_snapshots k JOIN imports i ON i.id = k.import_id WHERE k.as_of = ?",
+                    (snap["as_of"],)).fetchone()
+            snap["source_file"] = src[0] if src else None
+        for h in history:
+            h["created_at"] = (h["created_at"] or "").replace("T", " ")
+        if snap.get("created_at"):
+            snap["created_at"] = snap["created_at"].replace("T", " ")
+        self.db.commit()
+        return dict(engine="SQLite " + sqlite3.sqlite_version, filename=os.path.basename(self.path),
+                    size_bytes=os.path.getsize(self.path),
+                    generated_at=dt.datetime.now().isoformat(sep=" ", timespec="seconds"),
+                    snapshot=snap, tables=tables, history=history, live=False)
 
     def stats(self):
         q = lambda s: self.db.execute(s).fetchone()[0]

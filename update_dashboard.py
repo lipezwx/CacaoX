@@ -1110,6 +1110,8 @@ def build_data(R, slots, today):
         transfers=transfers[:TOP_TRANSFER],
         transfer_plan=plan,
         transfers_total=round(R["transfer_total"]),
+        db=R.get("db_meta") or dict(engine="SQLite", filename=os.path.basename(DB_PATH), size_bytes=0,
+                                    snapshot={}, tables=[], history=[], live=False),
         slots=slots)
 
 
@@ -1270,6 +1272,8 @@ def sync_database(a, today, R, slots, trend_raw):
             k = R["kpi"]
             print(f"  DB: vs {prev['as_of']}: materials {k['materials'] - prev['materials']:+d}, "
                   f"stock {k['total_stock'] - prev['total_kg']:+,.0f} kg, critical {k['critical'] - prev['critical']:+d}")
+        db.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        R["db_meta"] = db.summary()
         st = db.stats()
         print(f"  DB: {a.db} -> {st['imports']} imports, {st['rows']:,} rows, {st['days']} daily snapshots, "
               f"{st['saturation']} saturation readings")
