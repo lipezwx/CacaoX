@@ -1,5 +1,5 @@
 """
-Generate FICTIONAL sample workbooks for the Stock Intelligence dashboard.
+Generate FICTIONAL sample workbooks for the CacaoX dashboard.
 
 Nothing here comes from a real company: every material, quantity, price, batch,
 warehouse position and saturation reading is produced from a fixed random seed.

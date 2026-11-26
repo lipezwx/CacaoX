@@ -1,8 +1,9 @@
 """
-Stock Intelligence - dashboard updater
-======================================
-Reads two Excel workbooks (stock control + warehouse positions), recalculates every KPI,
-table, chart dataset and the daily transfer plan, and rewrites them into index.html.
+CacaoX - dashboard updater
+==========================
+Reads two Excel workbooks (stock control + warehouse positions), archives them in a
+local SQLite database (store.py), recalculates every KPI, table, chart dataset and the
+daily transfer plan, and rewrites them into index.html.
 
 Quick start (fictional demo data):
     python generate_sample_data.py
@@ -132,6 +133,9 @@ DEFAULT_KG_PER_POSITION = 1000    # used when a material has no kg-per-position 
 TREND_POINTS = 40                 # last N saturation readings shown in the trend chart
 NAME_MAX = 28                     # description length shown in the position map
 
+# --- Local SQLite history (see store.py) --------------------------------------
+DB_PATH = r"data/cacaox.db"      # git-ignored; use --no-db to skip the database
+
 BACKUP = True                # keep <dashboard>.bak of the previous version
 
 
@@ -218,7 +222,7 @@ def find_sheet(wb, name):
 def open_workbook_copy(path):
     """Open a private copy (the original is usually open in Excel / locked on a share).
     Returns (workbook, temp_dir); the caller closes the workbook and removes the folder."""
-    tmp_dir = tempfile.mkdtemp(prefix="stock_dash_")
+    tmp_dir = tempfile.mkdtemp(prefix="cacaox_")
     try:
         tmp = os.path.join(tmp_dir, "copy.xlsx")
         shutil.copy2(path, tmp)
@@ -226,6 +230,22 @@ def open_workbook_copy(path):
     except Exception:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
+
+
+def read_all_sheets(path):
+    """Every sheet of a workbook as {name: [row tuples]} (for the SQLite archive)."""
+    wb, tmp_dir = open_workbook_copy(path)
+    try:
+        out = {}
+        for name in wb.sheetnames:
+            ws = wb[name]
+            if hasattr(ws, "reset_dimensions"):
+                ws.reset_dimensions()
+            out[name] = [tuple(r) for r in ws.iter_rows(values_only=True)]
+        return out
+    finally:
+        wb.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def read_sheet(wb, name):
@@ -666,7 +686,7 @@ def _calculate(wb, today):
                 critical=critical, overstock=overstock, avail=avail, demand=demand,
                 transfers=transfers[:TOP_TRANSFER], transfer_total=transfer_total, slow=slow,
                 top_stock=top_stock, top_cons=demand[:TOP_CHART], desc=desc, today=today,
-                transfer_universe=transfer_universe, ext_batches=ext_batches,
+                transfer_universe=transfer_universe, ext_batches=ext_batches, all=L,
                 batch_expiry=batch_expiry)
 
 
@@ -765,7 +785,8 @@ def load_positions(path, desc):
             if d and sv is not None and dv is not None:
                 trend.append((d, sv, dv))
         trend.sort(key=lambda x: x[0])
-        trend = [[fmt_date_short(d), sv, dv] for d, sv, dv in trend[-TREND_POINTS:]]
+    trend_raw = trend
+    trend = [[fmt_date_short(d), sv, dv] for d, sv, dv in trend[-TREND_POINTS:]]
 
     # fallback saturation: 1 - free / total  (same formula as the sheet)
     if "ded" not in rep and sat_pct(ded) is not None:
@@ -773,7 +794,8 @@ def load_positions(path, desc):
     if "shared" not in rep and sat_pct(pool) is not None:
         rep["shared"] = sat_pct(pool)
     names = {c: desc[c][:NAME_MAX].strip().title() if c in desc else "" for c, _, _ in ded}
-    return dict(ded=ded, pool=pool, blocked=blocked, trend=trend, rep=rep, names={k: v for k, v in names.items() if v})
+    return dict(ded=ded, pool=pool, blocked=blocked, trend=trend, rep=rep, names={k: v for k, v in names.items() if v},
+                _trend_raw=trend_raw)
 
 
 # =============================================================================
@@ -1116,7 +1138,7 @@ def update_html(h, R, slots):
     # --- Ticker (4 repeats, same structure as before)
     items = [f"{fmt_int(k['materials'])} ACTIVE MATERIALS", f"{k['total_stock'] / 1e6:.2f}M KG IN STOCK",
              f"{fmt_int(k['critical'])} CRITICAL ITEMS", f"{fmt_int(k['transfer'])} KG TO TRANSFER"]
-    block = "<span>STOCK INTELLIGENCE</span><i>&#9632;</i>" + "".join(f"<span>{t}</span><i>&#9632;</i>" for t in items)
+    block = "<span>CACAOX</span><i>&#9632;</i>" + "".join(f"<span>{t}</span><i>&#9632;</i>" for t in items)
     h, n = re.subn(r'(<div class="ticker"><div>).*?(</div></div>)', lambda m: m.group(1) + block * 4 + m.group(2), h, count=1, flags=re.S)
     if n == 0:
         raise RuntimeError("Ticker not found in HTML")
@@ -1220,13 +1242,52 @@ def print_summary(R, slots):
         print(f"  ! {len(missing)} transfer material(s) have no dedicated position (all go to shared): {', '.join(missing[:8])}")
 
 
+def sync_database(a, today, R, slots, trend_raw):
+    """Archive the workbooks + results in SQLite and rebuild the saturation trend from the full history."""
+    try:
+        import store
+    except ImportError as e:
+        print(f"  ! SQLite store unavailable ({e}); continuing without history.")
+        return
+    db = store.Store(a.db)
+    try:
+        stock_id, new = db.import_workbook("stock", a.xlsx, today, read_all_sheets(a.xlsx))
+        print(f"  DB: stock workbook {'archived' if new else 'already stored'} (import #{stock_id})")
+        if os.path.isfile(a.sat_xlsx):
+            pos_id, new = db.import_workbook("positions", a.sat_xlsx, today, read_all_sheets(a.sat_xlsx))
+            print(f"  DB: positions workbook {'archived' if new else 'already stored'} (import #{pos_id})")
+        prev = db.previous_kpi(today)
+        db.save_snapshot(today, stock_id, R)
+        if trend_raw:
+            db.save_saturation(trend_raw, "sheet")
+        rep = slots.get("rep") or {}
+        if rep.get("shared") is not None and rep.get("ded") is not None:
+            db.save_saturation([(today, rep["shared"], rep["ded"])], "run")
+        history = db.saturation_trend(TREND_POINTS)
+        if history:
+            slots["trend"] = [[fmt_date_short(d), sv, dv] for d, sv, dv in history]
+        if prev:
+            k = R["kpi"]
+            print(f"  DB: vs {prev['as_of']}: materials {k['materials'] - prev['materials']:+d}, "
+                  f"stock {k['total_stock'] - prev['total_kg']:+,.0f} kg, critical {k['critical'] - prev['critical']:+d}")
+        st = db.stats()
+        print(f"  DB: {a.db} -> {st['imports']} imports, {st['rows']:,} rows, {st['days']} daily snapshots, "
+              f"{st['saturation']} saturation readings")
+    except Exception as e:                       # history must never block the dashboard update
+        print(f"  ! SQLite history not updated ({e}).")
+    finally:
+        db.close()
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Update the Stock Intelligence HTML dashboard from the ERP workbook")
+    ap = argparse.ArgumentParser(description="Update the CacaoX HTML dashboard from the ERP workbook")
     ap.add_argument("--xlsx", default=XLSX_PATH, help="Stock Control workbook")
     ap.add_argument("--sat-xlsx", default=SAT_XLSX_PATH, help="Position Saturation workbook (warehouse positions)")
     ap.add_argument("--html", default=HTML_PATH)
     ap.add_argument("--as-of", help="YYYY-MM-DD (default: today)")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--db", default=DB_PATH, help="SQLite history file (default: %(default)s)")
+    ap.add_argument("--no-db", action="store_true", help="do not read or write the SQLite history")
     a = ap.parse_args()
 
     today = dt.date.fromisoformat(a.as_of) if a.as_of else dt.date.today()
@@ -1255,6 +1316,10 @@ def main():
         if not m:
             sys.exit('Data block <script id="dash-data"> not found in HTML. Use the V3 dashboard file.')
         slots = json.loads(m.group(2))["slots"]
+
+    trend_raw = slots.pop("_trend_raw", None)
+    if not a.no_db and not a.dry_run:
+        sync_database(a, today, R, slots, trend_raw)
 
     slots, n_drop = drop_excluded_positions(slots, R["desc"])
     if n_drop:
