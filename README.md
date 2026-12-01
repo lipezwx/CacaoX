@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.png" width="128" alt="CacaoX app icon">
+</p>
+
 # CacaoX
 
 **Inventory intelligence for food and ingredient operations: from a raw ERP export to a daily transfer plan in one command.**
